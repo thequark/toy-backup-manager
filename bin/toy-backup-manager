@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# toy-backup-manager — Minimal Postgres 15+ backup engine (pure Linux + SQL)
+# ==============================================================================
+set -euo pipefail
+
+PGDATA="${PGDATA:-/var/lib/postgresql/data}"
+BACKUP_ROOT="${BACKUP_ROOT:-/backups}"
+ARCHIVE_DIR="${BACKUP_ROOT}/wal_archive"
+PGUSER="${PGUSER:-postgres}"
+PGDATABASE="${PGDATABASE:-production_db}"
+
+log() { printf '[toy-backup-manager] %s\n' "$*"; }
+err() { printf '[toy-backup-manager] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: toy-backup-manager <command> [options]
+
+Commands:
+  backup <id>                           Create a physical backup
+  restore <id> [--target-time <ts>]     Restore a backup (optional PITR timestamp)
+  archive-push <wal-path>               Archive a completed WAL segment
+  list                                  List available backups
+EOF
+}
+
+cmd_backup() {
+  local id="${1:?Usage: toy-backup-manager backup <id>}"
+  local dir="${BACKUP_ROOT}/${id}"
+  [[ ! -e "${dir}" ]] || err "Backup '${id}' already exists."
+  mkdir -p "${dir}" "${ARCHIVE_DIR}"
+
+  # Single psql session (required in PG 15+): start -> live tar -> stop & save backup_label
+  export TARGET_DIR="${dir}" PGDATA
+  psql -U "${PGUSER}" -d "${PGDATABASE}" -v ON_ERROR_STOP=1 \
+       -v id="${id}" -v label="${dir}/backup_label" <<'SQL'
+SELECT pg_backup_start(:'id', true) AS start_lsn;
+\! sh -c 'tar --exclude="pg_wal/*" --exclude="postmaster.pid" -cf "$TARGET_DIR/base.tar" -C "$PGDATA" . ; rc=$?; [ "$rc" -le 1 ]'
+\pset format unaligned
+\pset tuples_only on
+\o :label
+SELECT labelfile FROM pg_backup_stop(true);
+\o
+SQL
+  log "Backup '${id}' created."
+}
+
+cmd_restore() {
+  local id="${1:?Usage: toy-backup-manager restore <id> [--target-time <ts>]}"
+  local target_time=""
+  [[ "${2:-}" == "--target-time" ]] && target_time="${3:?Missing timestamp for --target-time}"
+
+  local dir="${BACKUP_ROOT}/${id}"
+  [[ -f "${dir}/base.tar" && -f "${dir}/backup_label" ]] || err "Backup '${id}' not found."
+  [[ ! -f "${PGDATA}/postmaster.pid" ]] || err "Stop Postgres before running restore."
+
+  find "${PGDATA}" -mindepth 1 -delete
+  tar -xf "${dir}/base.tar" -C "${PGDATA}"
+  mkdir -p "${PGDATA}/pg_wal" && chmod 0700 "${PGDATA}"
+  cp "${dir}/backup_label" "${PGDATA}/backup_label"
+
+  # Write clean recovery settings and signal archive recovery
+  sed -i '/^restore_command\|^recovery_target/d' "${PGDATA}/postgresql.auto.conf" 2>/dev/null || true
+  {
+    echo "restore_command = 'cp ${ARCHIVE_DIR}/%f %p'"
+    echo "recovery_target_timeline = 'latest'"
+    echo "recovery_target_action = 'promote'"
+    if [[ -n "${target_time}" ]]; then
+      echo "recovery_target_time = '${target_time}'"
+    else
+      echo "recovery_target = 'immediate'"
+    fi
+  } >> "${PGDATA}/postgresql.auto.conf"
+
+  touch "${PGDATA}/recovery.signal"
+  log "Restore staged for '${id}'${target_time:+ (target: ${target_time})}. Start Postgres to recover."
+}
+
+cmd_archive_push() {
+  local wal_path="${1:?Usage: toy-backup-manager archive-push <wal-path>}"
+  local dest="${ARCHIVE_DIR}/$(basename "${wal_path}")"
+  mkdir -p "${ARCHIVE_DIR}"
+  [[ -f "${dest}" ]] && return 0
+  cp "${wal_path}" "${dest}.tmp.$$" && mv "${dest}.tmp.$$" "${dest}"
+}
+
+cmd_list() {
+  printf '%-18s %-22s %-8s\n' "IDENTIFIER" "CREATED (UTC)" "SIZE"
+  for dir in "${BACKUP_ROOT}"/*; do
+    [[ -f "${dir}/base.tar" ]] || continue
+    printf '%-18s %-22s %-8s\n' \
+      "$(basename "${dir}")" \
+      "$(date -r "${dir}/base.tar" -u +"%Y-%m-%d %H:%M UTC")" \
+      "$(du -sh "${dir}" | cut -f1)"
+  done
+}
+
+case "${1:-}" in
+  ""|-h|--help) usage ;;
+  backup)       shift; cmd_backup "$@" ;;
+  restore)      shift; cmd_restore "$@" ;;
+  archive-push) shift; cmd_archive_push "$@" ;;
+  list)         cmd_list ;;
+  *)            err "Unknown command: '${1}'. Run 'toy-backup-manager --help'." ;;
+esac
