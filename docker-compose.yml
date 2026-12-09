@@ -15,7 +15,7 @@ services:
       - -c
       - archive_command=/usr/local/bin/toy-backup-manager archive-push %p
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
       - backups:/backups
 volumes:
   pgdata:
