@@ -1,0 +1,22 @@
+services:
+  postgres:
+    build: .
+    container_name: toy-pg-sandbox
+    environment:
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: production_db
+      TZ: UTC
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=/usr/local/bin/toy-backup-manager archive-push %p
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - backups:/backups
+volumes:
+  pgdata:
+  backups:
