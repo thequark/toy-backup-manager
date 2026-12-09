@@ -35,7 +35,7 @@ pause
 echo -e "\n Simulating storage volume loss (wiping PGDATA while stopped):"
 docker compose stop postgres >/dev/null
 docker compose run --rm --no-deps --user postgres --entrypoint bash postgres \
-  -c 'find /var/lib/postgresql/data -mindepth 1 -delete && ls -la /var/lib/postgresql/data'
+  -c 'find "$PGDATA" -mindepth 1 -delete && ls -la "$PGDATA"'
 pause
 
 echo -e "\n Restoring backup 'baseline' and restarting Postgres:"
