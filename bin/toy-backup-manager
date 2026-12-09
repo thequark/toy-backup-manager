@@ -4,6 +4,12 @@
 # ==============================================================================
 set -euo pipefail
 
+# Safety guard: prevent accidental execution against a host OS filesystem
+if [[ ! -f /.dockerenv && "${TOY_ALLOW_HOST:-0}" != "1" ]]; then
+  echo "ERROR: Run this inside the Docker sandbox (or set TOY_ALLOW_HOST=1 to override)." >&2
+  exit 1
+fi
+
 PGDATA="${PGDATA:-/var/lib/postgresql/data}"
 BACKUP_ROOT="${BACKUP_ROOT:-/backups}"
 ARCHIVE_DIR="${BACKUP_ROOT}/wal_archive"
@@ -33,7 +39,7 @@ cmd_backup() {
 
   # Single psql session (required in PG 15+): start -> live tar -> stop & save backup_label
   export TARGET_DIR="${dir}" PGDATA
-  psql -U "${PGUSER}" -d "${PGDATABASE}" -v ON_ERROR_STOP=1 \
+  psql -q -U "${PGUSER}" -d "${PGDATABASE}" -v ON_ERROR_STOP=1 \
        -v id="${id}" -v label="${dir}/backup_label" <<'SQL'
 SELECT pg_backup_start(:'id', true) AS start_lsn;
 \! sh -c 'tar --exclude="pg_wal/*" --exclude="postmaster.pid" -cf "$TARGET_DIR/base.tar" -C "$PGDATA" . ; rc=$?; [ "$rc" -le 1 ]'
